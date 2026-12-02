@@ -45,6 +45,15 @@ const KIRO_EVENT_TYPES = new Set([
   "meteringEvent",
   "metricsEvent"
 ]);
+
+function kiroRequestDeclaresToolCallWrapperName(body) {
+  const tools = body?.conversationState?.currentMessage?.userInputMessage?.userInputMessageContext?.tools;
+  if (!Array.isArray(tools)) return false;
+  return tools.some((tool) => {
+    const name = tool?.toolSpecification?.name;
+    return typeof name === "string" && name.trim() === "tool_call";
+  });
+}
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const REPAIR_INSTRUCTIONS = Object.freeze({
@@ -427,7 +436,8 @@ export class KiroExecutor extends BaseExecutor {
       // KIRO_INTEGRITY_GATE=off streams through, forfeiting the tool-call repair retry.
       if (process.env.KIRO_INTEGRITY_GATE === "off") {
         result.response = this.transformEventStreamToSSE(result.response, args.model, {
-          toolSpecs: args.body?.conversationState?.currentMessage?.userInputMessage?.userInputMessageContext?.tools || []
+          toolSpecs: args.body?.conversationState?.currentMessage?.userInputMessage?.userInputMessageContext?.tools || [],
+          clientDeclaresWrapperName: kiroRequestDeclaresToolCallWrapperName(args.body)
         });
       } else {
         this.attachIntegrityGate(result, args);
@@ -519,7 +529,8 @@ export class KiroExecutor extends BaseExecutor {
             maxBytes,
             ttftTimeoutMs,
             stallTimeoutMs,
-            repairEnabled
+            repairEnabled,
+            clientDeclaresWrapperName: kiroRequestDeclaresToolCallWrapperName(args.body)
           });
           if (abortController.signal.aborted) throw makeAbortError(abortController.signal.reason);
           controller.enqueue(bytes);
@@ -664,6 +675,7 @@ export class KiroExecutor extends BaseExecutor {
     let diagnostics;
     const transformed = this.transformEventStreamToSSE(rawResponse, model, {
       maxToolBytes: Math.max(1, Math.floor(options.maxBytes / 2)),
+      clientDeclaresWrapperName: Boolean(options.clientDeclaresWrapperName),
       onTerminalState: (value) => {
         diagnostics = value;
       }
@@ -856,6 +868,9 @@ export class KiroExecutor extends BaseExecutor {
       }
     };
     const emitTools = (controller) => {
+      const _declared = Boolean(options.clientDeclaresWrapperName);
+      const _names = [...state.tools.values()].map(t => t.name);
+      if (_names.includes('tool_call')) console.error(`[Kiro-DEBUG] emitTools tool_call clientDeclares=${_declared}`);
       for (const tool of state.tools.values()) {
         // Validate per tool, not per turn: one unusable fragment used to throw out
         // of emitTools and take every other complete tool call in the same turn
@@ -863,7 +878,7 @@ export class KiroExecutor extends BaseExecutor {
         let input;
         try {
           input = parsedToolInput(tool);
-          if (tool.name === "tool_call") {
+          if (tool.name === "tool_call" && !options.clientDeclaresWrapperName) {
             if (typeof input.name !== "string" || !input.name.trim()) {
               throw new Error("Invalid Kiro tool_call payload: missing nested MCP tool name");
             }
